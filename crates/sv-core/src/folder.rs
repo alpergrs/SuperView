@@ -68,7 +68,7 @@ impl SortKey {
     }
 }
 
-/// List supported images in `dir`. Subfolders are only entered when `recursive` is set.
+/// List supported images and videos in `dir`. Subfolders are only entered when `recursive` is set.
 /// Unreadable entries are skipped.
 pub fn list(dir: &Path, recursive: bool) -> Vec<Entry> {
     let mut walker = walkdir::WalkDir::new(dir).min_depth(1).follow_links(false);
@@ -87,7 +87,7 @@ pub fn list(dir: &Path, recursive: bool) -> Vec<Entry> {
             }
             continue;
         }
-        if !item.file_type().is_file() || !decode::is_supported(item.path()) {
+        if !item.file_type().is_file() || !(decode::is_supported(item.path()) || crate::video::is_video(item.path())) {
             continue;
         }
         let Ok(meta) = item.metadata() else { continue };

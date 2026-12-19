@@ -3,8 +3,10 @@
 mod batch_ui;
 mod browser;
 mod editor;
+mod folders;
 mod icons;
 mod library;
+mod playback;
 mod settings_ui;
 
 use crate::input::{self, Binding, Command};
@@ -70,6 +72,9 @@ pub struct App {
     mode: Mode,
     /// The viewer was entered from the browser, so Esc goes back there.
     from_browser: bool,
+    /// The thumbnails have been on screen since SuperView was started (or handed a file
+    /// by a second launch). Until then Esc on a picture closes the program.
+    seen_browser: bool,
     thumbs: ThumbLoader,
     tree: browser::Tree,
     grid: browser::GridState,
@@ -111,6 +116,17 @@ pub struct App {
     relist: bool,
     /// Start the slideshow as soon as the folder listing has arrived.
     autoplay_pending: bool,
+    /// Asked to show the current picture's own folder in the thumbnail view.
+    reveal_pending: bool,
+    /// "Edit With PhotoCraft" was clicked.
+    photocraft_pending: bool,
+    /// Folders waiting for "Yes" before they go to the Recycle Bin.
+    confirm_delete: Option<Vec<PathBuf>>,
+    /// "Create thumbnails" running in the background.
+    thumb_job: Option<Arc<sv_core::thumbs::BuildProgress>>,
+    /// Folders the next listing reads instead of `dir` (a slideshow of several folders).
+    roots: Option<Vec<PathBuf>>,
+    next_roots: Option<Vec<PathBuf>>,
     /// The picture is being reloaded after a save; drop the view rotation when it arrives.
     reset_view_on_reload: bool,
 
@@ -124,6 +140,11 @@ pub struct App {
 
     shown: Option<Shown>,
     pasted: Option<Arc<Ready>>,
+    /// The video on screen, while one is.
+    video: Option<playback::VideoView>,
+    /// Sound level and mute of the last video, for the next one.
+    video_volume: f64,
+    video_muted: bool,
     error: Option<String>,
     loading_since: Option<f64>,
     view: View,
@@ -159,6 +180,7 @@ impl App {
             requests,
             mode: Mode::Viewer,
             from_browser: false,
+            seen_browser: false,
             thumbs: ThumbLoader::new(&cc.egui_ctx),
             tree: browser::Tree::new(),
             grid: browser::GridState::default(),
@@ -185,6 +207,15 @@ impl App {
             checker: None,
             held_keys: Vec::new(),
             autoplay_pending: false,
+            reveal_pending: false,
+            photocraft_pending: false,
+            confirm_delete: None,
+            thumb_job: None,
+            roots: None,
+            next_roots: None,
+            video: None,
+            video_volume: 100.0,
+            video_muted: false,
             reset_view_on_reload: false,
             dir: None,
             recursive: false,
@@ -212,6 +243,7 @@ impl App {
             rng: seed | 1,
             settings,
         };
+        app.tree.cache = app.thumbs.store();
         // Started on its own (the exe itself was opened): show the start folder.
         let request = request.or_else(|| {
             app.settings.start_folder().map(|path| OpenRequest { path, recursive: false, slideshow: false })
@@ -228,6 +260,8 @@ impl App {
 
     fn open(&mut self, ctx: &egui::Context, request: OpenRequest, now: f64) {
         let path = request.path;
+        self.roots = self.next_roots.take();
+        self.grid.folders_marked.clear();
         self.editor.end_session();
         // Asked to show something hidden: then hidden things are wanted.
         if !self.show_hidden && folder::is_inside_hidden(&path) {
@@ -302,8 +336,9 @@ impl App {
         self.listing = Some(rx);
         let (id, recursive, ctx) = (self.listing_id, self.recursive, ctx.clone());
         let (key, descending) = (self.settings.sort_key, self.settings.sort_descending);
+        let roots = self.roots.clone().unwrap_or_else(|| vec![dir]);
         std::thread::spawn(move || {
-            let mut entries = folder::list(&dir, recursive);
+            let mut entries: Vec<Entry> = roots.iter().flat_map(|root| folder::list(root, recursive)).collect();
             folder::sort(&mut entries, key, descending);
             let _ = tx.send((id, entries));
             ctx.request_repaint();
@@ -351,11 +386,13 @@ impl App {
     /// there and otherwise near `fallback`.
     fn apply_filter(&mut self, keep: Option<PathBuf>, fallback: usize) {
         let (hidden_formats, show_hidden, query) = (&self.hidden_formats, self.show_hidden, &self.query);
+        let show_videos = self.settings.show_videos;
         self.entries = self
             .all_entries
             .iter()
             .filter(|e| {
-                let wanted_type = Format::from_extension(&e.path).is_none_or(|f| !hidden_formats.contains(&f));
+                let wanted_type = Format::from_extension(&e.path).is_none_or(|f| !hidden_formats.contains(&f))
+                    && (show_videos || !sv_core::video::is_video(&e.path));
                 (wanted_type && (show_hidden || !e.hidden) && query.matches(e)) || Some(&e.path) == keep.as_ref()
             })
             .cloned()
@@ -398,10 +435,24 @@ impl App {
     /// What Ctrl+C and Ctrl+X take in the browser: the selected folder tile, else the
     /// marked files, else the selected picture.
     fn browser_clip_targets(&self) -> Vec<PathBuf> {
+        let folders = self.picked_folders();
+        if !folders.is_empty() {
+            return folders;
+        }
         if let Some(i) = self.grid.folder_selected {
             return self.grid_folders().into_iter().nth(i).filter(|(_, name)| name != "..").map(|(path, _)| path).into_iter().collect();
         }
         self.targets()
+    }
+
+    /// The folders picked in the thumbnail view: the Ctrl/Shift-clicked ones, else the
+    /// selected folder tile (never "..").
+    fn picked_folders(&self) -> Vec<PathBuf> {
+        let folders = self.grid_folders();
+        if !self.grid.folders_marked.is_empty() {
+            return folders.into_iter().filter(|(p, n)| n != ".." && self.grid.folders_marked.contains(p)).map(|(p, _)| p).collect();
+        }
+        self.grid.folder_selected.and_then(|i| folders.into_iter().nth(i)).filter(|(_, n)| n != "..").map(|(p, _)| p).into_iter().collect()
     }
 
     /// Put files or folders on the clipboard, as Explorer would.
@@ -502,6 +553,9 @@ impl App {
             dialog = dialog.set_directory(last);
         }
         let Some(dest) = dialog.pick_folder() else { return };
+        if move_files {
+            self.release_video(&paths);
+        }
         let report = fileops::transfer(&paths, &dest, move_files);
         self.settings.last_target = Some(dest.display().to_string());
         self.save_settings();
@@ -588,7 +642,8 @@ impl App {
     }
 
     fn sync_loader(&mut self) {
-        let Some(current) = self.current_key() else {
+        // Videos are played, not decoded.
+        let Some(current) = self.current_key().filter(|k| !sv_core::video::is_video(&k.0)) else {
             self.loader.want(Vec::new());
             return;
         };
@@ -601,7 +656,7 @@ impl App {
         let mut keys = vec![current];
         for delta in [1, n.saturating_sub(1), 2] {
             let key = (self.entries[(self.index + delta) % n].path.clone(), 0);
-            if !keys.iter().any(|k| k.0 == key.0) {
+            if !keys.iter().any(|k| k.0 == key.0) && !sv_core::video::is_video(&key.0) {
                 keys.push(key);
             }
         }
@@ -675,7 +730,7 @@ impl App {
             self.loading_since = None;
             return;
         }
-        let Some(key) = self.current_key() else {
+        let Some(key) = self.current_key().filter(|_| !self.current_is_video()) else {
             self.shown = None;
             self.error = None;
             self.loading_since = None;
@@ -875,6 +930,19 @@ impl App {
                 self.settings.show_toolbar = !self.settings.show_toolbar;
                 self.save_settings();
             }
+            Command::ShowVideos => {
+                self.settings.show_videos = !self.settings.show_videos;
+                self.save_settings();
+                let keep = self.current_path().filter(|p| self.settings.show_videos || !sv_core::video::is_video(p)).cloned();
+                self.apply_filter(keep, self.index);
+                let text = if self.settings.show_videos { "Videos shown" } else { "Videos hidden" };
+                self.say(text.to_string(), now);
+                if self.settings.show_videos {
+                    if let Err(e) = sv_core::video::available() {
+                        self.say(e, now);
+                    }
+                }
+            }
             Command::Transparency => {
                 self.settings.transparency = self.settings.transparency.next();
                 self.save_settings();
@@ -885,6 +953,9 @@ impl App {
             Command::RotateLeft => self.view.rotate(false),
             Command::FlipH => self.view.flip_h = !self.view.flip_h,
             Command::FlipV => self.view.flip_v = !self.view.flip_v,
+            Command::Delete if self.mode == Mode::Browser && !self.picked_folders().is_empty() => {
+                self.confirm_delete = Some(self.picked_folders());
+            }
             Command::Delete => self.delete_current(now),
             Command::Rename => {
                 if self.pasted.is_none() {
@@ -913,8 +984,13 @@ impl App {
                 }
             }
             Command::Slideshow => {
+                let order = |random: bool| if random { "Random" } else { "Sequential" };
                 if self.slideshow_due.is_some() {
-                    self.stop_slideshow(ctx);
+                    // Pressed while it plays: switch between random and sequential order.
+                    // Esc or the mouse wheel stops it.
+                    self.settings.slideshow_random = !self.settings.slideshow_random;
+                    self.save_settings();
+                    self.say(format!("Slideshow: {}", order(self.settings.slideshow_random)), now);
                 } else if self.entries.len() > 1 {
                     self.set_mode(ctx, Mode::Viewer);
                     self.slideshow_due = Some(now + self.settings.slideshow_seconds as f64);
@@ -922,6 +998,7 @@ impl App {
                         self.slideshow_owns_fullscreen = true;
                         self.set_fullscreen(ctx, true);
                     }
+                    self.say(format!("Slideshow: {}", order(self.settings.slideshow_random)), now);
                 }
             }
             Command::Picker => self.picker = !self.picker,
@@ -958,9 +1035,13 @@ impl App {
                     self.stop_slideshow(ctx);
                 } else if self.fullscreen {
                     self.set_fullscreen(ctx, false);
+                } else if self.mode == Mode::Viewer && !self.seen_browser {
+                    // A picture opened on its own, the thumbnails never shown: Esc closes
+                    // SuperView, as in a plain picture viewer.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if self.mode == Mode::Viewer {
-                    // Esc on a picture never closes the program: it shows the thumbnails of
-                    // the picture's folder, with the picture selected.
+                    // Once the thumbnails have been used, Esc on a picture goes back to them,
+                    // with the picture selected.
                     self.set_mode(ctx, Mode::Browser);
                 } else {
                     // In the thumbnails Esc never closes the program either: it clears the
@@ -968,6 +1049,7 @@ impl App {
                     self.marked.clear();
                     self.grid.folder_selected = None;
                     self.grid.anchor = None;
+                    self.grid.folders_marked.clear();
                 }
             }
         }
@@ -994,7 +1076,14 @@ impl App {
 
     fn tick_slideshow(&mut self, ctx: &egui::Context, now: f64) {
         let Some(due) = self.slideshow_due else { return };
-        if now < due {
+        // A video plays to its end, then the slideshow moves on at once.
+        let video = self.video.as_ref().filter(|v| Some(&v.path) == self.current_path());
+        let video_done = video.is_some_and(|v| v.status.ended || v.error.is_some());
+        if video.is_some() && !video_done {
+            ctx.request_repaint_after_secs(0.5);
+            return;
+        }
+        if now < due && !video_done {
             ctx.request_repaint_after_secs((due - now) as f32);
             return;
         }
@@ -1032,6 +1121,8 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        // A video being played is locked by the player.
+        self.release_video(&paths);
         let mut gone = Vec::new();
         let mut problem = None;
         for path in &paths {
@@ -1050,6 +1141,10 @@ impl App {
     }
 
     fn commit_rename(&mut self, now: f64) {
+        // A video being played is locked by the player.
+        if let Some(path) = self.current_path().cloned().filter(|_| self.rename.is_some()) {
+            self.release_video(&[path]);
+        }
         let Some(dialog) = &mut self.rename else { return };
         let Some(old) = self.entries.get(self.index).map(|e| e.path.clone()) else {
             self.rename = None;
@@ -1089,7 +1184,7 @@ impl App {
     fn collect_commands(&mut self, ctx: &egui::Context, now: f64) -> Vec<Command> {
         let mut commands = Vec::new();
         // Keys belong to a text field or an open menu first.
-        let typing = self.rename.is_some() || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
+        let typing = self.rename.is_some() || self.confirm_delete.is_some() || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
         let mut events = ctx.input(|i| i.events.clone());
         events.append(&mut self.held_keys);
         for event in &events {
@@ -1106,6 +1201,8 @@ impl App {
                 }
                 egui::Event::Key { key, pressed: true, modifiers, .. }
                     if !typing && self.mode == Mode::Browser && !modifiers.any() && self.browser_key(*key) => {}
+                egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if !typing && self.mode == Mode::Viewer && !modifiers.any() && self.video_key(*key, ctx, now) => {}
                 egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if !typing => {
                     let ctrl = modifiers.ctrl || modifiers.command;
                     if let Some(c) = input::lookup(&self.bindings, *key, ctrl, modifiers.shift, modifiers.alt, *repeat) {
@@ -1113,7 +1210,10 @@ impl App {
                         // pages. PageUp, PageDown and the wheel still change the picture.
                         let pages = self.shown.as_ref().map_or(1, |s| s.ready.loaded.page_count);
                         let paged = self.mode == Mode::Viewer && pages > 1 && self.pasted.is_none();
+                        // Space stops a slideshow, whatever else it is set to do.
+                        let playing = self.slideshow_due.is_some() && self.mode == Mode::Viewer;
                         commands.push(match (c, *key) {
+                            (_, egui::Key::Space) if playing && !modifiers.any() => Command::Back,
                             (Command::Next, egui::Key::ArrowRight) if paged => Command::NextPage,
                             (Command::Prev, egui::Key::ArrowLeft) if paged => Command::PrevPage,
                             _ => c,
@@ -1154,6 +1254,43 @@ impl App {
             let folders = self.grid_folders();
             let Some((dir, _)) = self.grid.folder_selected.and_then(|i| folders.get(i)) else { return false };
             self.grid.open_dir = Some(dir.clone());
+            return true;
+        }
+        // S with the mouse over a folder plays that folder and its subfolders.
+        if key == egui::Key::S {
+            if let Some(folder) = self.grid.folder_hovered.clone() {
+                // Over one of the picked folders it plays all of them.
+                let picked = self.picked_folders();
+                let targets = if picked.contains(&folder) { picked } else { vec![folder] };
+                self.grid.folder_action = Some((targets, browser::FolderAction::Play));
+                return true;
+            }
+        }
+        // A letter or a digit goes to the next folder, then picture, whose name starts
+        // with it, as in Explorer. Pressed again it moves on, and after the last it starts
+        // over. Here that comes before the command the key has in the viewer.
+        let typed = key.name().chars().next().filter(|c| key.name().len() == 1 && c.is_ascii_alphanumeric());
+        if let Some(typed) = typed {
+            let folders = self.grid_folders();
+            let folder_names = folders.iter().map(|(_, name)| name.clone());
+            let names: Vec<String> = folder_names.chain(self.entries.iter().map(|e| file_name(&e.path))).collect();
+            let starts = |name: &String| name.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&typed));
+            let current = self.grid.folder_selected.unwrap_or(self.index + folders.len());
+            // From the tile after the current one when that already starts with the key,
+            // otherwise from the top.
+            let from = if names.get(current).is_some_and(starts) { current + 1 } else { 0 };
+            let found = (0..names.len()).map(|step| (from + step) % names.len()).find(|&slot| starts(&names[slot]));
+            match found {
+                Some(slot) if slot < folders.len() => {
+                    self.grid.folder_selected = Some(slot);
+                    self.grid.reveal = true;
+                }
+                Some(slot) => {
+                    self.grid.folder_selected = None;
+                    self.go_to(slot - folders.len());
+                }
+                None => {}
+            }
             return true;
         }
         let mut jump = |delta: i64| {
@@ -1241,6 +1378,13 @@ impl App {
         if has_file {
             item(ui, Command::CopyPath);
             item(ui, Command::ShowInExplorer);
+            if self.mode == Mode::Viewer {
+                let hint = "Show the thumbnails of the folder this picture is in";
+                if ui.add(egui::Button::new("Reveal in folder")).on_hover_text(hint).clicked() {
+                    self.reveal_pending = true;
+                    ui.close();
+                }
+            }
             item(ui, Command::Rename);
             item(ui, Command::Delete);
             item(ui, Command::Mark);
@@ -1380,6 +1524,8 @@ impl App {
             None => Command::DEFAULT_TOOLBAR.to_vec(),
         };
         ui.horizontal_wrapped(|ui| {
+            // Half as large again as ordinary text, like the menus: easier to read and hit.
+            enlarge_menu(ui);
             for command in commands {
                 let keys = input::shortcut(&self.bindings, command);
                 let tip = if keys.is_empty() { command.label().to_string() } else { format!("{}  ({keys})", command.label()) };
@@ -1387,7 +1533,43 @@ impl App {
                     out.push(command);
                 }
             }
+            // Set a little apart from the rest: it hands the picture to another program.
+            ui.add_space(ui.spacing().item_spacing.x * 3.0);
+            let text = egui::RichText::new("Edit With PhotoCraft").color(Color32::WHITE);
+            let button = egui::Button::new(text).fill(Color32::from_rgb(0, 103, 192));
+            let enabled = self.current_path().is_some() && self.pasted.is_none();
+            let tip = match &self.settings.photocraft_path {
+                Some(path) => format!("Open this picture in PhotoCraft ({path})"),
+                None => "Open this picture in PhotoCraft. The first time, you choose where PhotoCraft is.".to_string(),
+            };
+            if ui.add_enabled(enabled, button).on_hover_text(tip).clicked() {
+                self.photocraft_pending = true;
+            }
         });
+    }
+
+    /// Open the picture on screen in PhotoCraft. The first time, ask where PhotoCraft is.
+    fn edit_in_photocraft(&mut self, now: f64) {
+        let Some(picture) = self.current_path().filter(|_| self.pasted.is_none()).cloned() else { return };
+        let known = self.settings.photocraft_path.clone().filter(|p| Path::new(p).is_file());
+        let program = match known {
+            Some(program) => program,
+            None => {
+                let mut dialog = rfd::FileDialog::new().set_title("Where is PhotoCraft?");
+                if cfg!(windows) {
+                    dialog = dialog.add_filter("Programs", &["exe"]);
+                }
+                let Some(chosen) = dialog.pick_file() else { return };
+                let chosen = chosen.to_string_lossy().into_owned();
+                self.settings.photocraft_path = Some(chosen.clone());
+                self.save_settings();
+                chosen
+            }
+        };
+        match std::process::Command::new(&program).arg(&picture).spawn() {
+            Ok(_) => self.say(format!("Opened in PhotoCraft: {}", file_name(&picture)), now),
+            Err(e) => self.say(format!("Could not start PhotoCraft ({program}): {e}"), now),
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -1455,7 +1637,14 @@ impl App {
 
         // With a rectangle selected, a double-click must not turn into "crop" (Enter does that).
         if response.double_clicked() && !self.editor.crop_active() {
-            commands.push(Command::Browser);
+            if self.slideshow_due.is_some() || self.recursive {
+                // Out of a slideshow, or while looking through a folder with its
+                // subfolders: to the folder the picture on screen is in. Esc goes back to
+                // the whole list.
+                self.reveal_pending = true;
+            } else {
+                commands.push(Command::Browser);
+            }
         }
         if response.middle_clicked() {
             commands.push(Command::Fullscreen);
@@ -1473,6 +1662,10 @@ impl App {
         let wheel_zooms = (self.settings.wheel == WheelAction::Zoom) != ctrl;
         if steps != 0.0 && !wheel_zooms {
             commands.push(if steps < 0.0 { Command::Next } else { Command::Prev });
+        }
+        if self.video.is_some() && self.current_is_video() {
+            self.video_canvas(ui, canvas, now);
+            return;
         }
 
         // While a slow picture (RAW, HEIC, a huge JPEG) is still decoding, its thumbnail
@@ -1660,7 +1853,7 @@ impl App {
 
         if let Some((text, until)) = &self.toast {
             if now < *until {
-                badge(&painter, canvas.left_bottom() + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, text);
+                badge_sized(&painter, canvas.left_bottom() + vec2(14.0, -14.0), Align2::LEFT_BOTTOM, text, 20.0);
                 ctx.request_repaint_after_secs((*until - now) as f32);
             } else {
                 self.toast = None;
@@ -1800,12 +1993,18 @@ impl eframe::App for App {
         while let Ok(request) = self.requests.try_recv() {
             raise = true;
             if let Some(request) = request {
+                // Opened from outside: Esc on it closes again, as the first time.
+                self.seen_browser = false;
                 self.open(&ctx, request, now);
             }
         }
         if raise {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        if self.mode == Mode::Browser {
+            self.seen_browser = true;
         }
 
         // The mouse's back and forward buttons, and Alt+Left / Alt+Right as in Explorer.
@@ -1851,6 +2050,7 @@ impl eframe::App for App {
         self.poll_batch(now);
         self.poll_duplicates(now);
         self.sync_loader();
+        self.sync_video(&ctx, now);
         self.loader.poll();
         self.update_shown(now);
 
@@ -1889,14 +2089,33 @@ impl eframe::App for App {
         self.batch_window(&ctx, now);
         self.rename_window(&ctx, now);
         self.info_window(&ctx, now);
+        self.confirm_delete_window(&ctx, now);
+        self.thumb_job_panel(&ctx, now);
         self.duplicates_window(&ctx, &mut commands);
+
+        if std::mem::take(&mut self.photocraft_pending) {
+            self.edit_in_photocraft(now);
+        }
+
+        // "Reveal in folder": the thumbnails of the picture's own folder, the picture selected.
+        if std::mem::take(&mut self.reveal_pending) && !self.editor.is_dirty() {
+            if let Some(path) = self.current_path().filter(|_| self.pasted.is_none()).cloned() {
+                self.open(&ctx, OpenRequest { path, recursive: false, slideshow: false }, now);
+                self.set_mode(&ctx, Mode::Browser);
+            }
+        }
 
         // Folder changes asked for by the browser.
         if let Some(dir) = self.grid.open_dir.take() {
             self.open(&ctx, OpenRequest { path: dir, recursive: false, slideshow: false }, now);
         }
-        if let Some((path, action)) = self.grid.folder_action.take() {
+        if let Some((paths, action)) = self.grid.folder_action.take().filter(|(p, _)| !p.is_empty()) {
             use browser::FolderAction;
+            let path = paths[0].clone();
+            // A slideshow of several folders lists them all.
+            if paths.len() > 1 && matches!(action, FolderAction::Slideshow { .. } | FolderAction::Play) {
+                self.next_roots = Some(paths.clone());
+            }
             match action {
                 FolderAction::Open => self.grid.open_dir = Some(path),
                 FolderAction::OpenInExplorer => {
@@ -1909,9 +2128,20 @@ impl eframe::App for App {
                     self.open(&ctx, OpenRequest { path, recursive: subfolders, slideshow: true }, now);
                     self.force_recursive = None;
                 }
-                FolderAction::Copy => self.clip_files(vec![path], false, now),
-                FolderAction::Cut => self.clip_files(vec![path], true, now),
+                FolderAction::Play => {
+                    // In order, through the folder and everything below it.
+                    self.settings.slideshow_random = false;
+                    self.save_settings();
+                    self.force_recursive = Some(true);
+                    self.open(&ctx, OpenRequest { path, recursive: true, slideshow: true }, now);
+                    self.force_recursive = None;
+                    self.autoplay_pending = true;
+                }
+                FolderAction::Copy => self.clip_files(paths, false, now),
+                FolderAction::Cut => self.clip_files(paths, true, now),
                 FolderAction::Paste => self.paste_files(path, now),
+                FolderAction::Delete => self.confirm_delete = Some(paths),
+                FolderAction::CreateThumbs => self.start_thumb_job(paths, now),
             }
         }
         if std::mem::take(&mut self.grid.go_back) {
@@ -2023,7 +2253,12 @@ fn date_text(time: std::time::SystemTime) -> String {
 
 /// Small text label on a dark plate, readable over any picture.
 fn badge(painter: &egui::Painter, pos: egui::Pos2, anchor: Align2, text: &str) {
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(13.0), Color32::WHITE);
+    badge_sized(painter, pos, anchor, text, 13.0);
+}
+
+/// A [`badge`] with its own text size. Messages about what just happened are larger.
+fn badge_sized(painter: &egui::Painter, pos: egui::Pos2, anchor: Align2, text: &str, size: f32) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(size), Color32::WHITE);
     let rect = anchor.anchor_size(pos, galley.size());
     painter.rect_filled(rect.expand2(vec2(7.0, 4.0)), 4.0, Color32::from_black_alpha(190));
     painter.galley(rect.min, galley, Color32::WHITE);

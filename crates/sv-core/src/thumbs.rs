@@ -73,6 +73,9 @@ fn jpeg_thumb(data: &[u8]) -> Option<Bitmap> {
 
 /// Make a thumbnail from the file itself.
 pub fn make(path: &Path) -> Result<Bitmap, DecodeError> {
+    if crate::video::is_video(path) {
+        return crate::video::thumbnail(path, THUMB_SIDE).map_err(DecodeError::Decode);
+    }
     let data = std::fs::read(path)?;
     let format = Format::detect(&data, path).ok_or(DecodeError::Unsupported)?;
     if format == Format::Jpeg {
@@ -319,6 +322,11 @@ impl CacheStore {
             .clone()
     }
 
+    /// Whether `folder` has a cache file of its own.
+    pub fn has_cache(&self, folder: &Path) -> bool {
+        self.file_for(folder).exists()
+    }
+
     pub fn get(&self, path: &Path, size: u64, modified: SystemTime) -> Option<Bitmap> {
         let cache = self.folder(path.parent()?);
         let cache = cache.lock().unwrap();
@@ -465,4 +473,42 @@ pub fn load_or_make(
         store.put(path, size, modified, &bitmap);
     }
     Ok(bitmap)
+}
+
+/// Progress of [`build_cache`], shared with whoever shows it.
+#[derive(Default)]
+pub struct BuildProgress {
+    /// Pictures to look at; known once the folders have been listed.
+    pub total: std::sync::atomic::AtomicUsize,
+    /// Pictures looked at so far.
+    pub done: std::sync::atomic::AtomicUsize,
+    /// Thumbnails made and stored (the rest were already there or could not be read).
+    pub made: std::sync::atomic::AtomicUsize,
+    /// Set from outside to stop early.
+    pub stop: std::sync::atomic::AtomicBool,
+}
+
+/// Make and store the thumbnails of `entries` that the cache does not have yet. Every
+/// folder involved gets a cache file, whatever its size, and so do the `roots` the work
+/// was asked for, even without pictures of their own: that file records it was done.
+pub fn build_cache(store: &CacheStore, roots: &[PathBuf], entries: &[crate::folder::Entry], progress: &BuildProgress) {
+    use rayon::prelude::*;
+    use std::sync::atomic::Ordering;
+    for root in roots {
+        // Opening a folder's cache writes its file.
+        let _ = store.folder(root);
+    }
+    progress.total.store(entries.len(), Ordering::Relaxed);
+    entries.par_iter().for_each(|entry| {
+        if progress.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if store.get(&entry.path, entry.size, entry.modified).is_none() {
+            if let Ok(bitmap) = make(&entry.path) {
+                store.put(&entry.path, entry.size, entry.modified, &bitmap);
+                progress.made.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        progress.done.fetch_add(1, Ordering::Relaxed);
+    });
 }

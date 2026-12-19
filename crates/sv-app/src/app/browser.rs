@@ -11,15 +11,24 @@ pub enum FolderAction {
     Open,
     OpenInExplorer,
     Slideshow { subfolders: bool },
+    /// Start playing the folder with its subfolders, in order (S over a folder tile).
+    Play,
     Copy,
     Cut,
     Paste,
+    /// To the Recycle Bin, after asking.
+    Delete,
+    /// Make and keep the thumbnails of every picture inside, subfolders included.
+    CreateThumbs,
 }
 
 /// The right-click menu of a folder, in the grid and in the tree. `own` is false for the
-/// ".." tile, which stands for the parent folder and cannot itself be copied.
-fn folder_menu(ui: &mut egui::Ui, own: bool) -> Option<FolderAction> {
+/// ".." tile, which stands for the parent folder and cannot itself be copied. `count` is
+/// how many folders it acts on (the selected ones); `thumbs_missing` offers to make their
+/// thumbnails.
+fn folder_menu(ui: &mut egui::Ui, own: bool, count: usize, thumbs_missing: bool) -> Option<FolderAction> {
     enlarge_menu(ui);
+    let single = count <= 1;
     let mut chosen = None;
     let mut item = |ui: &mut egui::Ui, label: &str, keys: &str, action: FolderAction| {
         if ui.add(egui::Button::new(label).shortcut_text(keys)).clicked() {
@@ -27,16 +36,30 @@ fn folder_menu(ui: &mut egui::Ui, own: bool) -> Option<FolderAction> {
             ui.close();
         }
     };
-    item(ui, "Open", "", FolderAction::Open);
-    item(ui, "Open in Explorer", "Ctrl+Enter", FolderAction::OpenInExplorer);
+    if !single {
+        ui.weak(format!("{count} folders"));
+    }
+    if single {
+        item(ui, "Open", "", FolderAction::Open);
+        item(ui, "Open in Explorer", "Ctrl+Enter", FolderAction::OpenInExplorer);
+    }
     item(ui, "Slideshow", "", FolderAction::Slideshow { subfolders: false });
-    item(ui, "Slideshow with subfolders", "", FolderAction::Slideshow { subfolders: true });
+    item(ui, "Slideshow Recursive", "", FolderAction::Slideshow { subfolders: true });
     ui.separator();
     if own {
         item(ui, "Copy", "Ctrl+C", FolderAction::Copy);
         item(ui, "Cut", "Ctrl+X", FolderAction::Cut);
     }
-    item(ui, "Paste here", "", FolderAction::Paste);
+    if single {
+        item(ui, "Paste here", "", FolderAction::Paste);
+    }
+    if own {
+        item(ui, "Delete", "Del", FolderAction::Delete);
+    }
+    if thumbs_missing {
+        ui.separator();
+        item(ui, "Create thumbnails", "", FolderAction::CreateThumbs);
+    }
     chosen
 }
 
@@ -71,6 +94,13 @@ pub struct Tree {
     content_left: f32,
     /// Something chosen from a folder's right-click menu.
     pub action: Option<(PathBuf, FolderAction)>,
+    /// The thumbnail cache, to tell whether a folder's thumbnails were made.
+    pub cache: Option<Arc<sv_core::thumbs::CacheStore>>,
+}
+
+/// Whether `folder` has no thumbnail cache file yet, so "Create thumbnails" is offered.
+pub fn thumbs_missing(cache: Option<&sv_core::thumbs::CacheStore>, folder: &Path) -> bool {
+    cache.is_some_and(|c| !c.has_cache(folder))
 }
 
 /// Folder names in the tree are this much larger than ordinary text.
@@ -136,6 +166,7 @@ impl Tree {
             lookups_left: 0,
             content_left: 0.0,
             action: None,
+            cache: None,
         }
     }
 
@@ -226,7 +257,7 @@ impl Tree {
                     *clicked = Some(path.to_path_buf());
                 }
                 response.context_menu(|ui| {
-                    if let Some(action) = folder_menu(ui, true) {
+                    if let Some(action) = folder_menu(ui, true, 1, thumbs_missing(self.cache.as_deref(), path)) {
                         self.action = Some((path.to_path_buf(), action));
                     }
                 });
@@ -291,7 +322,12 @@ pub struct GridState {
     /// Which subfolder tile is selected, if any.
     pub folder_selected: Option<usize>,
     /// Something chosen from a folder's right-click menu.
-    pub folder_action: Option<(PathBuf, FolderAction)>,
+    /// What a folder menu (or a key) asked for, and the folders it is for.
+    pub folder_action: Option<(Vec<PathBuf>, FolderAction)>,
+    /// Folders picked with Ctrl+click or Shift+click, besides `folder_selected`.
+    pub folders_marked: HashSet<PathBuf>,
+    /// Where a Shift+click range of folders starts.
+    pub folder_anchor: Option<usize>,
     pub open_dir: Option<PathBuf>,
     /// Go to the parent folder (the Up button).
     pub go_up: bool,
@@ -300,9 +336,15 @@ pub struct GridState {
     pub set_recursive: Option<bool>,
     /// Where a Shift+click range starts: the picture last clicked without Shift.
     pub anchor: Option<PathBuf>,
+    /// The folder tile under the mouse, as of the last frame.
+    pub folder_hovered: Option<PathBuf>,
 }
 
 impl App {
+    pub(super) fn thumbs_missing(&self, folder: &Path) -> bool {
+        thumbs_missing(self.tree.cache.as_deref(), folder)
+    }
+
     /// The folder tiles of the grid, in order: ".." for the parent folder (unless this
     /// is the top of a drive), then the subfolders. With "Subfolders" on, their pictures
     /// are already in the list, so only ".." remains.
@@ -320,7 +362,11 @@ impl App {
     pub(super) fn browser_panels(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>, now: f64) {
         egui::Panel::top("browser_bar").show(ui, |ui| {
             ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| self.browser_bar(ui, commands));
+            ui.horizontal_wrapped(|ui| {
+                // Half as large again as ordinary text, like the menus: easier to read and hit.
+                enlarge_menu(ui);
+                self.browser_bar(ui, commands);
+            });
             self.search_bar(ui);
             ui.add_space(2.0);
         });
@@ -332,7 +378,7 @@ impl App {
                         self.grid.open_dir = Some(dir);
                     }
                     if let Some(action) = self.tree.action.take() {
-                        self.grid.folder_action = Some(action);
+                        self.grid.folder_action = Some((vec![action.0], action.1));
                     }
                 });
             });
@@ -343,6 +389,9 @@ impl App {
             });
         }
     }
+
+    /// The widest the folder path gets in the top bar, in points.
+    const PATH_WIDTH: f32 = 190.0;
 
     /// A button of the top bar: an icon or a word, as chosen in Settings. `selected` makes
     /// it an on/off switch shown pressed while on.
@@ -362,8 +411,19 @@ impl App {
         if self.bar_button(ui, Icon::Up, "Up", "Parent folder".to_string(), None) {
             self.grid.go_up = true;
         }
+        // The folder's path, kept short: its end is what tells folders apart, so the start
+        // is cut. Pointing at it shows all of it.
         let dir = self.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-        ui.strong(dir);
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let width = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x;
+        let mut short = dir.clone();
+        if width(&short) > Self::PATH_WIDTH {
+            let chars: Vec<char> = dir.chars().collect();
+            let fits = |skip: usize| width(&format!("…{}", chars[skip..].iter().collect::<String>())) <= Self::PATH_WIDTH;
+            let skip = (1..chars.len()).find(|&skip| fits(skip)).unwrap_or(chars.len());
+            short = format!("…{}", chars[skip..].iter().collect::<String>());
+        }
+        ui.add(egui::Label::new(egui::RichText::new(short).strong()).extend()).on_hover_text(dir);
         ui.separator();
 
         let mut recursive = self.recursive;
@@ -373,6 +433,11 @@ impl App {
         let mut show_hidden = self.show_hidden;
         if ui.checkbox(&mut show_hidden, "Hidden files").on_hover_text("Show hidden and system files and folders").changed() {
             self.set_show_hidden(show_hidden);
+        }
+        let mut show_videos = self.settings.show_videos;
+        let keys = input::shortcut(&self.bindings, Command::ShowVideos);
+        if ui.checkbox(&mut show_videos, "Videos").on_hover_text(format!("Show and play video files  ({keys})")).changed() {
+            commands.push(Command::ShowVideos);
         }
         let (mut key, mut descending) = (self.settings.sort_key, self.settings.sort_descending);
         egui::ComboBox::from_id_salt("sort").selected_text(format!("Sort: {}", key.label())).show_ui(ui, |ui| {
@@ -520,6 +585,7 @@ impl App {
         // Like Explorer: the folder's subfolders first, then its pictures. With
         // "Subfolders" on, their pictures are already in the list instead.
         let folders = self.grid_folders();
+        self.grid.folder_hovered = None;
         let folder_count = folders.len();
         if self.entries.is_empty() && folders.is_empty() {
             let text = if self.listing.is_some() {
@@ -597,10 +663,13 @@ impl App {
 
                     if let Some((folder, name)) = folders.get(slot) {
                         let response = ui.interact(rect, ui.scope_id().with(("folder", slot)), Sense::click());
-                        if self.grid.folder_selected == Some(slot) {
+                        if self.grid.folder_selected == Some(slot) || self.grid.folders_marked.contains(folder) {
                             painter.rect_filled(rect.shrink(2.0), 5.0, selection);
                         } else if response.hovered() {
                             painter.rect_filled(rect.shrink(2.0), 5.0, hover);
+                        }
+                        if response.hovered() && name != ".." {
+                            self.grid.folder_hovered = Some(folder.clone());
                         }
                         let square = Rect::from_min_size(min + vec2(7.0, 7.0), vec2(thumb, thumb));
                         paint_folder(&painter, square);
@@ -609,14 +678,42 @@ impl App {
                         let galley = painter.layout_job(job);
                         let label = egui::pos2(square.center().x - galley.size().x / 2.0, square.max.y + 4.0);
                         painter.galley(label, galley, text_color);
+                        let own = name != "..";
                         if response.double_clicked() {
                             self.grid.open_dir = Some(folder.clone());
-                        } else if response.clicked() || response.secondary_clicked() {
+                        } else if response.clicked() && own && (ctrl || shift) {
+                            // Ctrl+click adds or removes one folder, Shift+click a run of
+                            // them, as Explorer does.
+                            if let Some(previous) = self.grid.folder_selected.and_then(|i| folders.get(i)).filter(|(_, n)| n != "..") {
+                                self.grid.folders_marked.insert(previous.0.clone());
+                            }
+                            if shift {
+                                let from = self.grid.folder_anchor.or(self.grid.folder_selected).unwrap_or(slot);
+                                let (lo, hi) = (from.min(slot), from.max(slot));
+                                self.grid.folders_marked = folders[lo..=hi].iter().filter(|(_, n)| n != "..").map(|(p, _)| p.clone()).collect();
+                            } else if !self.grid.folders_marked.remove(folder) {
+                                self.grid.folders_marked.insert(folder.clone());
+                            }
+                            if self.grid.folder_anchor.is_none() || ctrl {
+                                self.grid.folder_anchor = Some(slot);
+                            }
+                            self.grid.folder_selected = Some(slot);
+                        } else if response.clicked() || (response.secondary_clicked() && !self.grid.folders_marked.contains(folder)) {
+                            // A plain click (or a right-click outside the picked ones) starts over.
+                            self.grid.folders_marked.clear();
+                            self.grid.folder_anchor = Some(slot);
                             self.grid.folder_selected = Some(slot);
                         }
                         response.context_menu(|ui| {
-                            if let Some(action) = folder_menu(ui, name != "..") {
-                                self.grid.folder_action = Some((folder.clone(), action));
+                            // On one of the picked folders the menu is for all of them.
+                            let targets: Vec<PathBuf> = if self.grid.folders_marked.contains(folder) {
+                                folders.iter().filter(|(p, _)| self.grid.folders_marked.contains(p)).map(|(p, _)| p.clone()).collect()
+                            } else {
+                                vec![folder.clone()]
+                            };
+                            let missing = own && targets.iter().any(|t| self.thumbs_missing(t));
+                            if let Some(action) = folder_menu(ui, own, targets.len(), missing) {
+                                self.grid.folder_action = Some((targets, action));
                             }
                         });
                         continue;

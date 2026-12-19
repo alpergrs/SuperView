@@ -35,6 +35,7 @@ pub enum Command {
     CopyPath,
     ShowInExplorer,
     Refresh,
+    ShowVideos,
     Mark,
     MarkAll,
     ClearMarks,
@@ -58,7 +59,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 49] = [
+    pub const ALL: [Command; 50] = [
         Command::Open,
         Command::Next,
         Command::Prev,
@@ -88,6 +89,7 @@ impl Command {
         Command::CopyPath,
         Command::ShowInExplorer,
         Command::Refresh,
+        Command::ShowVideos,
         Command::Mark,
         Command::MarkAll,
         Command::ClearMarks,
@@ -168,6 +170,7 @@ impl Command {
             Command::CopyPath => "Copy file path",
             Command::ShowInExplorer => "Open in Explorer",
             Command::Refresh => "Refresh",
+            Command::ShowVideos => "Show videos",
             Command::Mark => "Mark / unmark",
             Command::MarkAll => "Mark all",
             Command::ClearMarks => "Unmark all",
@@ -223,6 +226,7 @@ impl Command {
             Command::CopyPath => "Copy path",
             Command::ShowInExplorer => "Explorer",
             Command::Refresh => "Refresh",
+            Command::ShowVideos => "Videos",
             Command::Mark => "Mark",
             Command::MarkAll => "Mark all",
             Command::ClearMarks => "Unmark",
@@ -322,6 +326,7 @@ pub fn default_bindings() -> Vec<Binding> {
         Binding { shift: true, ..ctrl(Key::C, CopyPath) },
         ctrl(Key::Enter, ShowInExplorer),
         b(Key::F5, Refresh),
+        Binding { shift: true, ..b(Key::V, ShowVideos) },
         b(Key::M, Mark),
         b(Key::Insert, Mark),
         ctrl(Key::A, MarkAll),

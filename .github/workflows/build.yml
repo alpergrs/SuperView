@@ -32,23 +32,50 @@ jobs:
       - name: Build
         run: cargo build --release -p sv-app
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: superview-windows
-          path: target/release/superview.exe
-          if-no-files-found: error
-
-      # A push to main publishes the exe as a release, once per version: raise the
-      # version in Cargo.toml to publish the next one.
-      - name: Publish release
-        if: github.ref == 'refs/heads/main'
-        shell: bash
+      # Video playback: libmpv from the widely used Windows builds of mpv, shipped next to
+      # the exe. The build used is printed in the log.
+      - name: Fetch libmpv
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          if gh release view "$version" >/dev/null 2>&1; then
-            echo "$version is already published"
-          else
-            gh release create "$version" target/release/superview.exe --target "$GITHUB_SHA" --title "SuperView $version" --generate-notes
-          fi
+          $release = gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest | ConvertFrom-Json
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
+          if (-not $asset) { throw "No mpv-dev-x86_64 package in release $($release.tag_name)" }
+          Write-Host "libmpv: $($asset.name) from release $($release.tag_name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv-dev.7z
+          7z e mpv-dev.7z libmpv-2.dll -olibmpv -y
+          if (-not (Test-Path libmpv/libmpv-2.dll)) { throw "libmpv-2.dll not found in $($asset.name)" }
+          Copy-Item libmpv/libmpv-2.dll target/release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: superview-windows
+          path: |
+            target/release/superview.exe
+            target/release/libmpv-2.dll
+            THIRD-PARTY.md
+          if-no-files-found: error
+
+      # A push to main publishes a release, once per version: raise the version in
+      # Cargo.toml to publish the next one. The release is one zip with everything in it.
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $number = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $version = "v$number"
+          gh release view $version *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "$version is already published"; exit 0 }
+          $dir = "SuperView-$version-win64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/superview.exe, target/release/libmpv-2.dll, THIRD-PARTY.md, LICENSE, README.md $dir
+          Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
+          if (Test-Path RELEASE_NOTES.md) {
+            gh release create $version "$dir.zip" --target $env:GITHUB_SHA --title "SuperView $version" --notes-file RELEASE_NOTES.md
+          } else {
+            gh release create $version "$dir.zip" --target $env:GITHUB_SHA --title "SuperView $version" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

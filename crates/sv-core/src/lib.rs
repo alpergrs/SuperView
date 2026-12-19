@@ -10,3 +10,4 @@ pub mod metadata;
 pub mod save;
 pub mod settings;
 pub mod thumbs;
+pub mod video;

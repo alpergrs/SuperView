@@ -216,6 +216,31 @@ impl App {
         if ui.checkbox(&mut self.settings.show_toolbar, "Show the toolbar in the viewer").changed() {
             self.save_settings();
         }
+        ui.horizontal(|ui| {
+            ui.label("PhotoCraft:");
+            let known = self.settings.photocraft_path.clone();
+            match &known {
+                Some(path) => ui.weak(path),
+                None => ui.weak("chosen on the first \"Edit With PhotoCraft\""),
+            };
+            if ui.button(if known.is_some() { "Change…" } else { "Choose…" }).clicked() {
+                let mut dialog = rfd::FileDialog::new().set_title("Where is PhotoCraft?");
+                if cfg!(windows) {
+                    dialog = dialog.add_filter("Programs", &["exe"]);
+                }
+                if let Some(dir) = known.as_deref().and_then(|p| Path::new(p).parent()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(chosen) = dialog.pick_file() {
+                    self.settings.photocraft_path = Some(chosen.to_string_lossy().into_owned());
+                    self.save_settings();
+                }
+            }
+            if known.is_some() && ui.button("Forget").on_hover_text("Ask again on the next \"Edit With PhotoCraft\"").clicked() {
+                self.settings.photocraft_path = None;
+                self.save_settings();
+            }
+        });
         let label = "Thumbnail view: buttons as icons (point at one to see its name)";
         if ui.checkbox(&mut self.settings.browser_icons, label).changed() {
             self.save_settings();

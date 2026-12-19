@@ -39,7 +39,7 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
-    cache: Option<CacheStore>,
+    cache: Option<Arc<CacheStore>>,
     /// Folders large enough to get a cache file.
     cached_folders: Mutex<HashSet<PathBuf>>,
 }
@@ -62,7 +62,7 @@ impl ThumbLoader {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
-            cache: CacheStore::default_location(),
+            cache: CacheStore::default_location().map(Arc::new),
             cached_folders: Mutex::new(HashSet::new()),
         });
         {
@@ -132,12 +132,17 @@ impl ThumbLoader {
     }
 
     /// Which folders are big enough to keep their thumbnails on disk.
+    /// The cache on disk, for work done outside the loader.
+    pub fn store(&self) -> Option<Arc<CacheStore>> {
+        self.shared.cache.clone()
+    }
+
     pub fn set_cached_folders(&self, folders: HashSet<PathBuf>) {
         *self.shared.cached_folders.lock().unwrap() = folders;
     }
 
     pub fn cache_size(&self) -> u64 {
-        self.shared.cache.as_ref().map_or(0, CacheStore::total_size)
+        self.shared.cache.as_ref().map_or(0, |c| c.total_size())
     }
 
     pub fn clear_cache(&self) {
@@ -185,8 +190,12 @@ fn worker(shared: &Shared, tx: &mpsc::Sender<(PathBuf, Option<TextureHandle>)>, 
                 queue = shared.wake.wait(queue).unwrap();
             }
         };
-        let on_disk = job.path.parent().is_some_and(|dir| shared.cached_folders.lock().unwrap().contains(dir));
-        let store = shared.cache.as_ref().filter(|_| on_disk);
+        // Large folders get a cache file, and so do folders whose thumbnails were made
+        // on request ("Create thumbnails").
+        let on_disk = job.path.parent().is_some_and(|dir| {
+            shared.cached_folders.lock().unwrap().contains(dir) || shared.cache.as_ref().is_some_and(|c| c.has_cache(dir))
+        });
+        let store = shared.cache.as_deref().filter(|_| on_disk);
         let texture = thumbs::load_or_make(store, &job.path, job.size, job.modified).ok().map(|b| {
             let image = ColorImage::from_rgba_unmultiplied([b.width as usize, b.height as usize], &b.rgba);
             ctx.load_texture("thumb", image, TextureOptions::LINEAR)

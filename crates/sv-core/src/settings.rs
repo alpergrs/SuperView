@@ -145,6 +145,8 @@ pub struct Settings {
     pub cache_threshold_mb: u32,
     pub show_tree: bool,
     pub show_preview: bool,
+    /// Video files are listed and played.
+    pub show_videos: bool,
     /// The thumbnail view's top bar shows icons instead of words.
     pub browser_icons: bool,
     /// Folder last used for "copy to" / "move to".
@@ -154,6 +156,8 @@ pub struct Settings {
     /// The folder shown when SuperView is started on its own, without a picture or folder.
     /// `None` means the user's Pictures folder.
     pub start_folder: Option<String>,
+    /// The PhotoCraft program, for "Edit With PhotoCraft". `None` until it is first chosen.
+    pub photocraft_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -180,9 +184,11 @@ impl Default for Settings {
             show_tree: true,
             show_preview: true,
             browser_icons: true,
+            show_videos: false,
             last_target: None,
             keys: None,
             start_folder: None,
+            photocraft_path: None,
         }
     }
 }

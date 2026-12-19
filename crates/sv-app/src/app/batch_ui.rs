@@ -400,6 +400,18 @@ impl App {
                 }
             } else if let Some(format) = sv_core::decode::Format::from_extension(path) {
                 facts.push(("Format", format.name().to_string()));
+            } else if sv_core::video::is_video(path) {
+                let kind = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+                facts.push(("Format", format!("Video ({kind})")));
+                if let Some(view) = self.video.as_ref().filter(|v| &v.path == path) {
+                    let status = view.status;
+                    if status.width > 0 {
+                        facts.push(("Dimensions", format!("{} × {} pixels", status.width, status.height)));
+                    }
+                    if let Some(duration) = status.duration {
+                        facts.push(("Duration", sv_core::video::time_text(duration)));
+                    }
+                }
             }
             if let Some(entry) = self.entries.iter().find(|e| &e.path == path) {
                 facts.push(("File size", format!("{}   ({} bytes)", human_size(entry.size), entry.size)));
@@ -413,7 +425,10 @@ impl App {
         let mut open = true;
         let mut save = false;
         let mut copied = false;
-        egui::Window::new("Information").open(&mut open).collapsible(false).resizable(false).default_width(460.0).show(ctx, |ui| {
+        // Opens roomy, can be resized from its corner, and scrolls when the text is long.
+        let window = egui::Window::new("Information").open(&mut open).collapsible(false).resizable(true);
+        window.default_size([660.0, 600.0]).min_size([380.0, 260.0]).scroll([false, true]).show(ctx, |ui| {
+            ui.set_min_width(ui.available_width());
             let b = &mut self.batch;
             match &single {
                 Some(path) => {
@@ -448,11 +463,9 @@ impl App {
                         copied = true;
                     }
                 });
-                egui::ScrollArea::vertical().id_salt("generation").max_height(200.0).show(ui, |ui| {
-                    // Read-only, but the text can still be selected and copied in part.
-                    let mut shown = text.as_str();
-                    ui.add(egui::TextEdit::multiline(&mut shown).desired_width(f32::INFINITY).desired_rows(4));
-                });
+                // Read-only, but the text can still be selected and copied in part.
+                let mut shown = text.as_str();
+                ui.add(egui::TextEdit::multiline(&mut shown).desired_width(f32::INFINITY).desired_rows(4));
             }
             ui.separator();
             let many = single.is_none();
@@ -464,7 +477,7 @@ impl App {
                         ui.label("");
                     }
                     ui.label(label);
-                    let edit = egui::TextEdit::singleline(&mut b.text[i]).desired_width(250.0);
+                    let edit = egui::TextEdit::singleline(&mut b.text[i]).desired_width((ui.available_width() - 8.0).max(250.0));
                     let edit = if i == 3 { edit.hint_text("2024-05-31 14:30:00") } else { edit };
                     if ui.add_enabled(can_write, edit).changed() && many {
                         b.change[i] = true;

@@ -5,12 +5,13 @@
 # SuperView
 
 A fast picture viewer for Windows, in the spirit of ACDSee and IrfanView. It opens at once,
-puts the picture first, and does everything from the keyboard. It is one `.exe` file with
-nothing to install.
+puts the picture first, and does everything from the keyboard. Nothing to install: unzip and
+run.
 
 - **Viewer** — zoom, pan, fullscreen, slideshow, rotate, animations, multi-page TIFF.
 - **Thumbnail browser** — folder tree, thumbnails, preview, sorting, filtering, search.
-- **Many formats** — JPEG, PNG, GIF, BMP, WebP, TIFF, HEIC, AVIF, camera RAW and PSD.
+- **Many formats** — JPEG, PNG, GIF, BMP, WebP, TIFF, HEIC, AVIF, camera RAW and PSD,
+  and videos (switched on with Shift+V).
 - **Editing** — crop, resize, straighten, light and colour, sharpen, blur, noise reduction,
   with undo. RAW files can be developed from the sensor data.
 - **File work** — rename, delete to the Recycle Bin, copy and move, an Explorer-compatible
@@ -25,6 +26,7 @@ nothing to install.
 - [Editing and saving](#editing-and-saving)
 - [Batch tools](#batch-tools)
 - [Search and duplicates](#search-and-duplicates)
+- [Videos](#videos)
 - [Formats](#formats)
 - [Settings](#settings)
 - [Command line](#command-line)
@@ -34,8 +36,9 @@ nothing to install.
 
 ## Download and run
 
-Download `superview.exe` from the [Releases](../../releases/latest) page, put it anywhere
-and run it. Windows 10 and 11, 64-bit.
+Download the zip (`SuperView-v…-win64.zip`) from the [Releases](../../releases/latest) page,
+unzip it into a folder of your choice and run `superview.exe`. Keep `libmpv-2.dll` next to it:
+it plays the videos. Windows 10 and 11, 64-bit.
 
 The file is not signed, so the first time Windows may show "Windows protected your PC".
 Choose **More info → Run anyway**.
@@ -91,14 +94,18 @@ Right-click anywhere for the menu; **F1** lists all keys.
 
 Good to know:
 
-- **Esc never closes the program.** It closes the open panel, stops the slideshow, leaves
-  fullscreen, and then shows the thumbnails of the picture's folder.
+- **Esc** closes the open panel, stops the slideshow and leaves fullscreen. After that, on a
+  picture opened by itself (from Explorer, say) it closes SuperView; once you have used the
+  thumbnail view, it goes back to the thumbnails instead.
 - **End of the folder.** At the last (or first) picture a red line shows on that side. Keep
   pressing for half a second and the viewer wraps around to the other end.
 - **Zoomed in**, dragging moves the picture, up to a little past its edges. A picture that
   fits the window is not moved; dragging selects a part of it instead (see below).
-- **Slideshow.** The time per picture, random order and looping are in the right-click menu
-  and in Settings. Turning the mouse wheel stops the slideshow.
+- **Slideshow.** `S` starts it and shows whether the order is random or sequential; `S`
+  again while it plays switches between the two. Space, Esc or the mouse wheel stops it.
+- **With subfolders**, a double-click goes to the thumbnails of the folder the picture is
+  in, and Esc goes to the thumbnails of the whole list. The time
+  per picture and looping are in the right-click menu and in Settings.
 - **Multi-page TIFF.** A book with the page number (such as 1 / 9) shows at the right.
   The Right and Left arrows, or the arrow buttons at the bottom, turn the pages; PageDown, PageUp and the mouse wheel go to the
   next and previous picture.
@@ -120,7 +127,8 @@ as in Explorer, and a `..` tile leads to the parent folder.
 | Go into a folder | Double-click it, or select it and press Enter |
 | Back to the folder you came from (or the parent folder) | Backspace or the mouse back button |
 | Previous / next folder | Mouse back / forward buttons, Alt+Left / Alt+Right |
-| Mark / unmark a picture | Space, `M`, Insert |
+| Go to the next folder or picture starting with a letter | That letter or digit |
+| Mark / unmark a picture | Space, Insert |
 | Mark a range | Shift+click |
 | Add or remove one picture | Ctrl+click |
 | Mark all / unmark all | Ctrl+A / Ctrl+Shift+A |
@@ -135,6 +143,10 @@ as in Explorer, and a `..` tile leads to the parent folder.
 
 Commands work on the marked pictures, or on the selected one when nothing is marked.
 
+Letters and digits jump to names here, as in Explorer: folders first, then pictures, and the
+same key again moves on to the next match. The viewer's single-letter keys (such as `I` for
+Information) are therefore reached from the top bar or the right-click menu in this view.
+
 **The top bar** has the parent-folder button, the Subfolders switch (shows the pictures of
 all subfolders too), the Hidden files switch, sorting, the file-type filter, the thumbnail
 size and buttons for the file commands and tools. The buttons are icons; point at one to see
@@ -145,8 +157,16 @@ selected picture or folder) on the Windows clipboard as files, so you can paste 
 Explorer, and files copied in Explorer can be pasted here. Pasting never overwrites a file:
 a name that is taken gets " (2)" added.
 
-**Right-click a folder** (a tile, or a name in the tree) for Open, Open in Explorer,
-Slideshow, Slideshow with subfolders, Copy, Cut and Paste here.
+**Several folders** can be picked as files can: Ctrl+click adds or removes one, Shift+click
+picks a run. **Right-click a folder** (a tile, or a name in the tree) for Open, Open in
+Explorer, Slideshow, Slideshow Recursive, Copy, Cut, Paste here and Delete; on one of the
+picked folders these act on all of them, and a slideshow then runs through them all. Del
+moves the picked folders to the Recycle Bin, after asking. Pressing `S` with the mouse over
+a folder plays it and its subfolders in order.
+
+**Create thumbnails** (in the same menu, while a folder has none yet) makes and keeps the
+thumbnails of every picture in the folder and all its subfolders, whatever their size, so
+they show at once later. A small panel shows the progress and has a Stop button.
 
 **Hidden and system files** are left out unless you switch them on. The switch starts on
 when SuperView is opened with a hidden file or folder.
@@ -228,6 +248,31 @@ These work on the marked files, or on every picture shown when nothing is marked
   the largest of each group" marks the rest, which you can then delete or move. The search
   itself deletes nothing.
 
+## Videos
+
+Videos are left out until you switch them on: tick **Videos** in the thumbnail view's top
+bar, or press **Shift+V** anywhere. The choice is remembered. Video thumbnails show a still
+from a tenth of the way in, a ▶ sign and the running time.
+
+Almost every kind of video plays: MP4, MOV, MKV, WebM, AVI, WMV, FLV, MPEG, MTS/M2TS, 3GP,
+OGV and more, with sound. Playback uses libmpv, which comes as `libmpv-2.dll` next to
+`superview.exe`; keep the two together.
+
+| Action | Keys and mouse |
+|---|---|
+| Play / pause | Space, or the button on the bar |
+| Back / forward 5 seconds | Left / Right |
+| Louder / quieter | Up / Down |
+| Mute | `M` |
+| Rotate right / left, flip horizontally | `R` / `L`, `H` (also from the toolbar and the right-click menu) |
+| Jump to a point | Click or drag the position bar |
+| Next / previous file | PageDown / PageUp |
+| Open in the default video player (back to the thumbnails) | `V` |
+| Show or hide videos | Shift+V |
+
+The bar at the bottom shows while the mouse moves and while the video is paused. In a
+slideshow a video plays to its end before the next file comes.
+
 ## Formats
 
 | Format | Viewing | Saving |
@@ -260,6 +305,9 @@ Ctrl+, opens the settings.
 - **Keys** — give any command your own key.
 - **Toolbar** — show a toolbar in the viewer and choose its buttons; icons or words in the
   thumbnail view.
+  The viewer's toolbar ends with a blue **Edit With PhotoCraft** button, which opens the
+  picture in PhotoCraft; the first time, you choose where PhotoCraft is. Settings → Toolbar
+  shows the chosen program, with Change… and Forget.
 - **Status bar** — choose the fields: file name, position in the folder, width × height,
   format, file size, date and zoom.
 - **Windows** — add SuperView to Explorer, or remove it again.
