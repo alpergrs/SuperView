@@ -7,7 +7,7 @@ use sv_core::thumbs::{self, BuildProgress};
 
 impl App {
     /// Start "Create thumbnails" for `folders` and everything below them.
-    pub(super) fn start_thumb_job(&mut self, folders: Vec<PathBuf>, now: f64) {
+    pub(super) fn start_thumb_job(&mut self, ctx: &egui::Context, folders: Vec<PathBuf>, now: f64) {
         if self.thumb_job.is_some() {
             self.say("Thumbnails are already being made".to_string(), now);
             return;
@@ -19,6 +19,7 @@ impl App {
         let progress = Arc::new(BuildProgress::default());
         self.thumb_job = Some(progress.clone());
         let (show_videos, show_hidden) = (self.settings.show_videos, self.show_hidden);
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let entries: Vec<Entry> = folders
                 .iter()
@@ -28,6 +29,7 @@ impl App {
             thumbs::build_cache(&store, &folders, &entries, &progress);
             // Seen by `thumb_job_panel` as the end.
             progress.total.store(usize::MAX, Ordering::Relaxed);
+            ctx.request_repaint();
         });
     }
 

@@ -22,6 +22,14 @@ pub enum FolderAction {
     CreateThumbs,
 }
 
+/// Files and folders being dragged in the thumbnail view.
+pub struct DragFiles(pub Vec<PathBuf>);
+
+/// Outline a folder that dragged files would go into on release.
+fn paint_drop_target(painter: &egui::Painter, rect: Rect, color: Color32) {
+    painter.rect_stroke(rect, 5.0, egui::Stroke::new(2.5, color), egui::StrokeKind::Inside);
+}
+
 /// The right-click menu of a folder, in the grid and in the tree. `own` is false for the
 /// ".." tile, which stands for the parent folder and cannot itself be copied. `count` is
 /// how many folders it acts on (the selected ones); `thumbs_missing` offers to make their
@@ -96,6 +104,8 @@ pub struct Tree {
     pub action: Option<(PathBuf, FolderAction)>,
     /// The thumbnail cache, to tell whether a folder's thumbnails were made.
     pub cache: Option<Arc<sv_core::thumbs::CacheStore>>,
+    /// Files dropped on a folder name: what, and where to.
+    pub dropped: Option<(Vec<PathBuf>, PathBuf)>,
 }
 
 /// Whether `folder` has no thumbnail cache file yet, so "Create thumbnails" is offered.
@@ -167,6 +177,7 @@ impl Tree {
             content_left: 0.0,
             action: None,
             cache: None,
+            dropped: None,
         }
     }
 
@@ -256,6 +267,13 @@ impl Tree {
                 if response.clicked() {
                     *clicked = Some(path.to_path_buf());
                 }
+                // Thumbnails dragged here go into this folder.
+                if response.dnd_hover_payload::<DragFiles>().is_some() {
+                    paint_drop_target(ui.painter(), response.rect.expand(2.0), ui.visuals().hyperlink_color);
+                }
+                if let Some(payload) = response.dnd_release_payload::<DragFiles>() {
+                    self.dropped = Some((payload.0.clone(), path.to_path_buf()));
+                }
                 response.context_menu(|ui| {
                     if let Some(action) = folder_menu(ui, true, 1, thumbs_missing(self.cache.as_deref(), path)) {
                         self.action = Some((path.to_path_buf(), action));
@@ -328,6 +346,8 @@ pub struct GridState {
     pub folders_marked: HashSet<PathBuf>,
     /// Where a Shift+click range of folders starts.
     pub folder_anchor: Option<usize>,
+    /// Files dropped on a folder tile: what, and where to.
+    pub dropped: Option<(Vec<PathBuf>, PathBuf)>,
     pub open_dir: Option<PathBuf>,
     /// Go to the parent folder (the Up button).
     pub go_up: bool,
@@ -662,7 +682,24 @@ impl App {
                     let painter = ui.painter_at(rect);
 
                     if let Some((folder, name)) = folders.get(slot) {
-                        let response = ui.interact(rect, ui.scope_id().with(("folder", slot)), Sense::click());
+                        let response = ui.interact(rect, ui.scope_id().with(("folder", slot)), Sense::click_and_drag());
+                        // A folder tile takes dropped thumbnails, and can itself be dragged.
+                        if response.dnd_hover_payload::<DragFiles>().is_some() {
+                            paint_drop_target(&painter, rect.shrink(2.0), accent);
+                        }
+                        if let Some(payload) = response.dnd_release_payload::<DragFiles>() {
+                            self.grid.dropped = Some((payload.0.clone(), folder.clone()));
+                        }
+                        if response.drag_started() && name != ".." {
+                            let picked = self.grid.folders_marked.contains(folder);
+                            let what: Vec<PathBuf> = if picked {
+                                let folders = folders.iter().filter(|(p, _)| self.grid.folders_marked.contains(p)).map(|(p, _)| p.clone());
+                                folders.chain(self.marked.iter().cloned()).collect()
+                            } else {
+                                vec![folder.clone()]
+                            };
+                            response.dnd_set_drag_payload(DragFiles(what));
+                        }
                         if self.grid.folder_selected == Some(slot) || self.grid.folders_marked.contains(folder) {
                             painter.rect_filled(rect.shrink(2.0), 5.0, selection);
                         } else if response.hovered() {
@@ -721,7 +758,17 @@ impl App {
 
                     let index = slot - folder_count;
                     let Some(entry) = self.entries.get(index).cloned() else { break };
-                    let response = ui.interact(rect, ui.scope_id().with(("cell", index)), Sense::click());
+                    let response = ui.interact(rect, ui.scope_id().with(("cell", index)), Sense::click_and_drag());
+                    if response.drag_started() {
+                        // A marked picture takes the other marked ones (and picked folders) along.
+                        let what: Vec<PathBuf> = if self.marked.contains(&entry.path) {
+                            let files = self.entries.iter().filter(|e| self.marked.contains(&e.path)).map(|e| e.path.clone());
+                            files.chain(self.grid.folders_marked.iter().cloned()).collect()
+                        } else {
+                            vec![entry.path.clone()]
+                        };
+                        response.dnd_set_drag_payload(DragFiles(what));
+                    }
 
                     if index == self.index && self.grid.folder_selected.is_none() {
                         painter.rect_filled(rect.shrink(2.0), 5.0, selection);

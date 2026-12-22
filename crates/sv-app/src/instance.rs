@@ -61,6 +61,8 @@ pub fn claim(request: Option<&OpenRequest>, tx: Sender<Option<OpenRequest>>, wak
     let name = socket_name();
     if let Ok(ns) = name.as_str().to_ns_name::<GenericNamespaced>() {
         if let Ok(mut conn) = Stream::connect(ns) {
+            // Started by the user just now, this copy may let the running one come forward.
+            crate::foreground::allow_others();
             if conn.write_all(encode(request).as_bytes()).is_ok() {
                 let _ = conn.flush();
                 return false;

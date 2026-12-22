@@ -3,6 +3,7 @@
 
 mod app;
 mod fileclip;
+mod foreground;
 mod input;
 mod instance;
 mod loader;

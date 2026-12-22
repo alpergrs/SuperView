@@ -152,6 +152,16 @@ all subfolders too), the Hidden files switch, sorting, the file-type filter, the
 size and buttons for the file commands and tools. The buttons are icons; point at one to see
 its name and key. Settings → Toolbar can change them to words.
 
+**Prepare for email** (right-click a picture, or the marked ones) makes copies for sending:
+pictures wider than 1920 or taller than 1080 pixels are made just small enough to fit inside
+1920 × 1080, and every copy is saved as a JPEG at 70% quality in a `_email` folder next to
+the originals. The originals are not touched; an older copy of the same name is replaced.
+
+**Drag and drop:** drag a thumbnail (or several marked ones, or picked folders) onto a folder
+in the tree on the left, or onto a folder tile, to move it there; hold Ctrl as you let go to
+copy instead. A label at the mouse says which it will be. Nothing is ever overwritten: a
+name that is taken gets " (2)" added.
+
 **The clipboard works with Explorer.** Ctrl+C and Ctrl+X put the marked files (or the
 selected picture or folder) on the Windows clipboard as files, so you can paste them in
 Explorer, and files copied in Explorer can be pasted here. Pasting never overwrites a file:

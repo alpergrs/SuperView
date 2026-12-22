@@ -3,6 +3,7 @@
 mod batch_ui;
 mod browser;
 mod editor;
+mod email;
 mod folders;
 mod icons;
 mod library;
@@ -18,7 +19,7 @@ use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, Sense, Vec2};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use sv_core::folder::{self, Entry, SortKey};
 use sv_core::settings::{Backdrop, FitMode, Settings, Theme, WheelAction};
 use sv_core::decode::Format;
@@ -124,6 +125,8 @@ pub struct App {
     confirm_delete: Option<Vec<PathBuf>>,
     /// "Create thumbnails" running in the background.
     thumb_job: Option<Arc<sv_core::thumbs::BuildProgress>>,
+    /// "Prepare for email" running in the background.
+    email_job: Option<email::EmailJob>,
     /// Folders the next listing reads instead of `dir` (a slideshow of several folders).
     roots: Option<Vec<PathBuf>>,
     next_roots: Option<Vec<PathBuf>>,
@@ -159,6 +162,8 @@ pub struct App {
     help: bool,
     rename: Option<RenameDialog>,
     toast: Option<(String, f64)>,
+    /// A short message at the top right ("3 files cut"), and until when it shows.
+    notice: Option<(String, f64)>,
     title: String,
     rng: u64,
 }
@@ -211,6 +216,7 @@ impl App {
             photocraft_pending: false,
             confirm_delete: None,
             thumb_job: None,
+            email_job: None,
             roots: None,
             next_roots: None,
             video: None,
@@ -239,6 +245,7 @@ impl App {
             help: false,
             rename: None,
             toast: None,
+            notice: None,
             title: String::new(),
             rng: seed | 1,
             settings,
@@ -461,13 +468,12 @@ impl App {
             return;
         }
         let on_system_clipboard = crate::fileclip::set(&paths, cut);
-        let what = if paths.len() == 1 { file_name(&paths[0]) } else { format!("{} items", paths.len()) };
-        let verb = if cut { "Cut" } else { "Copied" };
+        let what = count_text(&paths);
+        // How many, at the top right: "2 files cut", "25 files copied".
+        self.notice = Some((format!("{what} {}", if cut { "cut" } else { "copied" }), now + 3.0));
         if cfg!(windows) && !on_system_clipboard {
             // Still usable inside SuperView, and worth knowing when Explorer shows nothing.
-            self.say(format!("{verb} {what}, but Windows refused the clipboard. Pasting works inside SuperView only"), now + 3.0);
-        } else {
-            self.say(format!("{verb} {what}. Ctrl+V pastes"), now);
+            self.say("Windows refused the clipboard. Pasting works inside SuperView only".to_string(), now + 3.0);
         }
         // SuperView's own copy of the list is only for when the system clipboard did not
         // take it. Otherwise the system clipboard is the one truth: after copying anything
@@ -1171,6 +1177,59 @@ impl App {
         }
     }
 
+    /// Thumbnails dragged onto a folder (in the tree or a folder tile) move there; with
+    /// Ctrl held at the drop they are copied. While dragging, a label follows the mouse.
+    fn drag_and_drop(&mut self, ctx: &egui::Context, now: f64) {
+        let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if let Some(payload) = egui::DragAndDrop::payload::<browser::DragFiles>(ctx) {
+            if let Some(pointer) = ctx.pointer_latest_pos() {
+                let what = count_text(&payload.0);
+                let text = if copy { format!("Copy {what}") } else { format!("Move {what}  (Ctrl: copy)") };
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag_label")));
+                badge(&painter, pointer + vec2(18.0, 14.0), Align2::LEFT_TOP, &text);
+            }
+            ctx.request_repaint();
+        }
+        let Some((paths, dest)) = self.grid.dropped.take().or_else(|| self.tree.dropped.take()) else { return };
+        // Dropped where they already are: nothing to do.
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p != &dest && (copy || p.parent() != Some(dest.as_path()))).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let report = fileops::paste(&paths, &dest, !copy);
+        if !copy {
+            self.remove_paths(&report.done);
+        }
+        self.marked.clear();
+        self.grid.folders_marked.clear();
+        self.tree.refresh();
+        self.subdirs = self.dir.as_deref().map(|d| browser::subfolders(d, self.show_hidden)).unwrap_or_default();
+        if self.dir.as_deref() == Some(dest.as_path()) {
+            self.relist = true;
+        }
+        let verb = if copy { "copied" } else { "moved" };
+        let mut text = format!("{} {verb} to {}", count_text(&report.done), file_name(&dest));
+        if !report.skipped.is_empty() {
+            text.push_str(&format!(", {} skipped", report.skipped.len()));
+        }
+        if let Some((path, error)) = report.failed.first() {
+            text.push_str(&format!(", {} failed ({}: {error})", report.failed.len(), file_name(path)));
+        }
+        self.notice = Some((text, now + 4.0));
+    }
+
+    /// The message at the top right of the picture or thumbnail area.
+    fn draw_notice(&mut self, ctx: &egui::Context, area: Rect, now: f64) {
+        let Some((text, until)) = &self.notice else { return };
+        if now > *until {
+            self.notice = None;
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("notice")));
+        badge_sized(&painter, area.right_top() + vec2(-18.0, 16.0), Align2::RIGHT_TOP, text, 20.0);
+        ctx.request_repaint_after_secs((*until - now) as f32);
+    }
+
     fn say(&mut self, text: String, now: f64) {
         self.toast = Some((text, now + 2.5));
     }
@@ -1384,6 +1443,21 @@ impl App {
                     self.reveal_pending = true;
                     ui.close();
                 }
+            }
+            let count = self.targets().len();
+            let label = if count > 1 { format!("Prepare {count} pictures for email") } else { "Prepare for email".to_string() };
+            let hint = "Copies made smaller (at most 1920 × 1080) and saved as JPEG at 70% quality in a _email folder next to the pictures";
+            // Room on the left for an envelope, drawn over the button.
+            let response = ui.add(egui::Button::new(format!("        {label}")));
+            let height = response.rect.height() * 0.42;
+            let envelope = Rect::from_min_size(
+                egui::pos2(response.rect.left() + ui.spacing().button_padding.x, response.rect.center().y - height / 2.0),
+                vec2(height * 1.45, height),
+            );
+            paint_envelope(ui.painter(), envelope, ui.visuals().text_color());
+            if response.on_hover_text(hint).clicked() {
+                self.start_email_job(&ui.ctx().clone(), self.targets(), now);
+                ui.close();
             }
             item(ui, Command::Rename);
             item(ui, Command::Delete);
@@ -2001,6 +2075,7 @@ impl eframe::App for App {
         if raise {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            crate::foreground::raise_own_window();
         }
 
         if self.mode == Mode::Browser {
@@ -2074,13 +2149,19 @@ impl eframe::App for App {
         if self.mode == Mode::Viewer && self.editor.panel && !self.fullscreen {
             egui::Panel::right("edit").resizable(true).default_size(300.0).min_size(260.0).show(ui, |ui| self.edit_panel(ui, now));
         }
-        if self.mode == Mode::Browser {
-            egui::CentralPanel::default().show(ui, |ui| self.grid(ui, &mut commands, now));
+        let central = if self.mode == Mode::Browser {
+            egui::CentralPanel::default().show(ui, |ui| self.grid(ui, &mut commands, now)).response.rect
         } else {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(background)).show(ui, |ui| {
-                self.canvas(ui, &mut commands, now);
-            });
-        }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(background))
+                .show(ui, |ui| {
+                    self.canvas(ui, &mut commands, now);
+                })
+                .response
+                .rect
+        };
+        self.drag_and_drop(&ctx, now);
+        self.draw_notice(&ctx, central, now);
         self.thumbs.end_frame();
         self.rename_dialog(&ctx, now);
         self.help_window(&ctx);
@@ -2091,6 +2172,7 @@ impl eframe::App for App {
         self.info_window(&ctx, now);
         self.confirm_delete_window(&ctx, now);
         self.thumb_job_panel(&ctx, now);
+        self.email_job_panel(&ctx, now);
         self.duplicates_window(&ctx, &mut commands);
 
         if std::mem::take(&mut self.photocraft_pending) {
@@ -2141,7 +2223,7 @@ impl eframe::App for App {
                 FolderAction::Cut => self.clip_files(paths, true, now),
                 FolderAction::Paste => self.paste_files(path, now),
                 FolderAction::Delete => self.confirm_delete = Some(paths),
-                FolderAction::CreateThumbs => self.start_thumb_job(paths, now),
+                FolderAction::CreateThumbs => self.start_thumb_job(&ctx, paths, now),
             }
         }
         if std::mem::take(&mut self.grid.go_back) {
@@ -2262,6 +2344,26 @@ fn badge_sized(painter: &egui::Painter, pos: egui::Pos2, anchor: Align2, text: &
     let rect = anchor.anchor_size(pos, galley.size());
     painter.rect_filled(rect.expand2(vec2(7.0, 4.0)), 4.0, Color32::from_black_alpha(190));
     painter.galley(rect.min, galley, Color32::WHITE);
+}
+
+/// A small envelope, for "Prepare for email".
+fn paint_envelope(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stroke = egui::Stroke::new(1.6, color);
+    painter.rect_stroke(rect, 1.5, stroke, egui::StrokeKind::Middle);
+    let fold = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.58);
+    painter.add(egui::Shape::line(vec![rect.left_top(), fold, rect.right_top()], stroke));
+}
+
+/// "1 file", "25 files", "2 folders", "3 files and 1 folder".
+fn count_text(paths: &[PathBuf]) -> String {
+    let folders = paths.iter().filter(|p| p.is_dir()).count();
+    let files = paths.len() - folders;
+    let part = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match (files, folders) {
+        (_, 0) => part(files, "file", "files"),
+        (0, _) => part(folders, "folder", "folders"),
+        _ => format!("{} and {}", part(files, "file", "files"), part(folders, "folder", "folders")),
+    }
 }
 
 /// A book with the page number under it, at the right edge of the picture area: the sign

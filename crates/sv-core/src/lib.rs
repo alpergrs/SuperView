@@ -4,6 +4,7 @@ pub mod batch;
 pub mod decode;
 pub mod dupes;
 pub mod edit;
+pub mod email;
 pub mod fileops;
 pub mod folder;
 pub mod metadata;
